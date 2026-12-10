@@ -193,8 +193,16 @@ def _interval_metric(
     n_v: npt.NDArray[np.number],
     dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
 ) -> npt.NDArray[MetricResultScalarType]:
-    """Metric for interval data."""
-    return (v1 - v2).astype(dtype) ** 2  # ty:ignore[unsupported-operator]
+    """Metric for interval data: squared distance preserving the true spacing.
+
+    The difference is computed through :func:`_safe_diff`, which promotes narrow
+    integer dtypes (``int8``/``int16``/``int32`` and their unsigned variants) to
+    a width that cannot wrap and keeps arbitrary-precision integers exact. Only
+    then is the difference cast to ``dtype`` and squared, so readings stored in
+    narrow integer formats retain their real distances instead of wrapping.
+    """
+    diff = _safe_diff(v1, v2)
+    return np.asarray(diff, dtype=dtype) ** 2
 
 
 def _ratio_metric(
