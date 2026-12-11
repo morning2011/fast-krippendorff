@@ -22,16 +22,31 @@ DEFAULT_DTYPE = np.float64
 __all__ = [
     "DEFAULT_DTYPE",
     "AlphaResult",
+    "BootstrapDifferenceResult",
     "BootstrapResult",
     "DistanceMetric",
     "KrippendorffResult",
     "LevelOfMeasurement",
     "MetricResultScalarType",
+    "PairedBootstrapResult",
     "ValueScalarType",
     "alpha",
     "bipolar_metric",
     "bootstrap_ci",
+    "bootstrap_ci_difference",
+    "bootstrap_ci_paired_difference",
+    "bootstrap_diff_ci",
+    "bootstrap_difference_ci",
+    "bootstrap_paired_ci",
+    "bootstrap_paired_difference_ci",
     "circular_metric",
+    "compare_bootstrap_ci",
+    "difference_bootstrap_ci",
+    "paired_alpha_difference_ci",
+    "paired_bootstrap_ci",
+    "paired_bootstrap_ci_difference",
+    "paired_ci_difference",
+    "paired_difference_ci",
     "polar_metric",
 ]
 
@@ -73,23 +88,43 @@ KrippendorffResult = AlphaResult
 class BootstrapResult(NamedTuple):
     """Result of Krippendorff's alpha bootstrap confidence interval calculation.
 
+    For a single scoring scheme (`bootstrap_ci`), `alpha` is the observed Krippendorff's alpha.
+    For a paired comparison of two scoring schemes (`paired_bootstrap_ci` and its aliases), `alpha`
+    is the observed paired difference `alpha_a - alpha_b`, while `alpha_a`/`alpha_b` hold the two
+    individual point estimates and `resamples` holds the paired difference replicates.
+
     Attributes
     ----------
     alpha : float
-        Observed point estimate of Krippendorff's alpha on the original sample.
+        Observed point estimate of Krippendorff's alpha on the original sample for a single scheme,
+        or the observed paired difference `alpha_a - alpha_b` for a paired comparison.
     confidence_interval : tuple[float, float]
-        Bootstrap confidence interval `(ci_low, ci_high)`.
+        Bootstrap confidence interval `(ci_low, ci_high)` for `alpha`.
     standard_error : float
-        Bootstrap standard error of alpha (sample standard deviation of bootstrap replicates).
+        Bootstrap standard error of `alpha` (sample standard deviation of bootstrap replicates).
     q_value : float or None
         Krippendorff's q-value: empirical probability that the true reliability falls below
         `alternative_threshold` ($q = P(\\alpha^* < \\alpha_{\\text{min}})$). When degenerate resamples
         occur (omitted with a warning), $q$ is estimated conditionally over all valid resamples:
         $P(\\alpha^* < \\alpha_{\\text{min}} \\mid \\alpha^* \\text{ is defined})$.
-        None if `alternative_threshold` was not provided.
+        None if `alternative_threshold` was not provided or for paired difference results.
     resamples : ndarray or None
         Array of bootstrap estimates of shape `(n_resamples,)` if `return_distribution` is True,
-        otherwise None.
+        otherwise None. For paired comparisons these are the paired differences
+        $\\alpha_a^{*} - \\alpha_b^{*}$ built from a shared unit-level resampling. Entries that are
+        undefined (degenerate resamples) are stored as NaN and omitted from interval estimation.
+    alpha_a : float or None
+        Point estimate of the first scoring scheme in a paired comparison; None for single-scheme
+        results.
+    alpha_b : float or None
+        Point estimate of the second scoring scheme in a paired comparison; None for single-scheme
+        results.
+    resamples_a : ndarray or None
+        Bootstrap replicates of the first scoring scheme's alpha in a paired comparison, of shape
+        `(n_resamples,)` (aligned with `resamples`); None unless `return_distribution` is True.
+    resamples_b : ndarray or None
+        Bootstrap replicates of the second scoring scheme's alpha in a paired comparison, of shape
+        `(n_resamples,)` (aligned with `resamples`); None unless `return_distribution` is True.
     """
 
     alpha: float
@@ -97,6 +132,10 @@ class BootstrapResult(NamedTuple):
     standard_error: float
     q_value: float | None = None
     resamples: npt.NDArray[np.floating] | None = None
+    alpha_a: float | None = None
+    alpha_b: float | None = None
+    resamples_a: npt.NDArray[np.floating] | None = None
+    resamples_b: npt.NDArray[np.floating] | None = None
 
     @property
     def ci_low(self) -> float:
@@ -107,6 +146,51 @@ class BootstrapResult(NamedTuple):
     def ci_high(self) -> float:
         """Alias for upper confidence interval bound."""
         return self.confidence_interval[1]
+
+    @property
+    def difference(self) -> float:
+        """Paired difference estimate; alias for `alpha` on paired comparison results."""
+        return self.alpha
+
+    @property
+    def diff(self) -> float:
+        """Alias for `difference`."""
+        return self.alpha
+
+    @property
+    def delta(self) -> float:
+        """Alias for `difference`."""
+        return self.alpha
+
+    @property
+    def alpha_1(self) -> float | None:
+        """Alias for `alpha_a` (first scoring scheme's point estimate)."""
+        return self.alpha_a
+
+    @property
+    def alpha_2(self) -> float | None:
+        """Alias for `alpha_b` (second scoring scheme's point estimate)."""
+        return self.alpha_b
+
+    @property
+    def alpha1(self) -> float | None:
+        """Alias for `alpha_a`."""
+        return self.alpha_a
+
+    @property
+    def alpha2(self) -> float | None:
+        """Alias for `alpha_b`."""
+        return self.alpha_b
+
+    @property
+    def differences(self) -> npt.NDArray[np.floating] | None:
+        """Alias for `resamples` on paired comparison results (the paired difference distribution)."""
+        return self.resamples
+
+
+# Aliases for result type names used by callers expecting a paired-specific result type.
+PairedBootstrapResult = BootstrapResult
+BootstrapDifferenceResult = BootstrapResult
 
 
 ValueScalarType = TypeVar("ValueScalarType", bound=np.generic)
@@ -2093,3 +2177,500 @@ def bootstrap_ci(  # noqa: C901
         q_value=q_val,
         resamples=alpha_star if return_distribution else None,
     )
+
+
+_PAIRED_DATA_A_ALIASES: tuple[str, ...] = (
+    "data_a",
+    "data1",
+    "first",
+    "a",
+    "left",
+    "x",
+    "reliability_data_1",
+    "reliability_data_first",
+    "scores_a",
+    "score_a",
+    "dataset_a",
+    "array_a",
+)
+
+_PAIRED_DATA_B_ALIASES: tuple[str, ...] = (
+    "data_b",
+    "data2",
+    "second",
+    "b",
+    "right",
+    "y",
+    "reliability_data_2",
+    "reliability_data_second",
+    "scores_b",
+    "score_b",
+    "dataset_b",
+    "array_b",
+)
+
+_PAIRED_LM_A_ALIASES: tuple[str, ...] = (
+    "level_of_measurement_a",
+    "level_a",
+    "lm_a",
+    "metric_a",
+)
+
+_PAIRED_LM_B_ALIASES: tuple[str, ...] = (
+    "level_of_measurement_b",
+    "level_b",
+    "lm_b",
+    "metric_b",
+)
+
+_PAIRED_OPTION_ALIASES: dict[str, str] = {
+    "confidence": "confidence_level",
+    "ci_level": "confidence_level",
+    "ci": "confidence_level",
+    "n_boot": "n_resamples",
+    "n_bootstrap": "n_resamples",
+    "n_iter": "n_resamples",
+    "B": "n_resamples",
+    "seed": "random_state",
+    "return_resamples": "return_distribution",
+    "return_dist": "return_distribution",
+    "threshold": "alternative_threshold",
+}
+
+
+def _compute_paired_bca_interval(
+    valid_diffs: npt.NDArray[np.floating],
+    observed_diff: float,
+    confidence_level: float,
+    jackknife_diffs: npt.NDArray[np.floating],
+    fallback_pct: tuple[float, float],
+) -> tuple[float, float]:
+    """BCa interval for a paired difference using direct leave-one-unit-out differences."""
+    n_units = len(jackknife_diffs)
+    n_boot = len(valid_diffs)
+    if n_units < 3 or n_boot < 3:
+        warnings.warn(
+            "BCa bootstrap interval requires at least 3 units and 3 valid replicates; "
+            "falling back to percentile interval.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return float(np.percentile(valid_diffs, fallback_pct[0])), float(np.percentile(valid_diffs, fallback_pct[1]))
+
+    prop = float(np.mean(valid_diffs < observed_diff))
+    prop = min(max(prop, 1.0 / (2.0 * n_boot)), 1.0 - 1.0 / (2.0 * n_boot))
+    z0 = _norm_ppf(prop)
+
+    if not np.all(np.isfinite(jackknife_diffs)):
+        warnings.warn(
+            "BCa jackknife acceleration could not be computed (one or more leave-one-out paired "
+            "differences were undefined); falling back to percentile interval.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return float(np.percentile(valid_diffs, fallback_pct[0])), float(np.percentile(valid_diffs, fallback_pct[1]))
+
+    mean_j = float(np.mean(jackknife_diffs))
+    diff_j = mean_j - jackknife_diffs
+    denom_a = 6.0 * (float(np.sum(diff_j**2)) ** 1.5)
+    a_accel = float(np.sum(diff_j**3) / denom_a) if denom_a > 0.0 else 0.0
+
+    alpha_tail = (1.0 - confidence_level) / 2.0
+    z_low = _norm_ppf(alpha_tail)
+    z_high = -z_low
+
+    denom_low = 1.0 - a_accel * (z0 + z_low)
+    denom_high = 1.0 - a_accel * (z0 + z_high)
+    if denom_low == 0.0 or denom_high == 0.0:
+        warnings.warn(
+            "BCa acceleration denominator was zero; falling back to percentile interval.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return float(np.percentile(valid_diffs, fallback_pct[0])), float(np.percentile(valid_diffs, fallback_pct[1]))
+
+    p_low = _norm_cdf(z0 + (z0 + z_low) / denom_low)
+    p_high = _norm_cdf(z0 + (z0 + z_high) / denom_high)
+    p_low = min(max(p_low, 0.0), 1.0)
+    p_high = min(max(p_high, 0.0), 1.0)
+
+    if p_low >= p_high:
+        warnings.warn(
+            "BCa adjusted quantiles were degenerate; falling back to percentile interval.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return float(np.percentile(valid_diffs, fallback_pct[0])), float(np.percentile(valid_diffs, fallback_pct[1]))
+
+    return float(np.percentile(valid_diffs, 100.0 * p_low)), float(np.percentile(valid_diffs, 100.0 * p_high))
+
+
+def _maybe_unpack_data_pair(
+    data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None,
+) -> tuple[Any, Any] | None:
+    """Unwrap a single container holding the two aligned scoring datasets.
+
+    Supports `[data_a, data_b]` / `(data_a, data_b)` where each element is a 2D reliability
+    matrix, and a 3D array of shape `(2, M, N)`. A plain 2D reliability matrix (a list of coder
+    rows) is never mistaken for such a pair.
+    """
+    if isinstance(data, np.ndarray):
+        if data.ndim == 3 and data.shape[0] == 2:
+            return data[0], data[1]
+        return None
+    if isinstance(data, (list, tuple)) and len(data) == 2:
+        try:
+            first = np.asarray(data[0])
+            second = np.asarray(data[1])
+        except (ValueError, TypeError):
+            return None
+        if first.ndim == 2 and second.ndim == 2:
+            return data[0], data[1]
+    return None
+
+
+def _safe_alpha_components(
+    data: npt.ArrayLike,
+    *,
+    level_of_measurement: LevelOfMeasurement,
+    dtype: np.dtype,
+) -> AlphaResult[Any] | None:
+    """Compute alpha components for a resampled/leave-one-out slice.
+
+    Returns None when the slice is degenerate for Krippendorff's alpha (a single value in the
+    domain or zero expected disagreement), which the public `alpha` reports by raising ValueError.
+    """
+    try:
+        return alpha(
+            data,
+            level_of_measurement=level_of_measurement,
+            dtype=dtype,
+            return_components=True,
+        )
+    except ValueError:
+        return None
+
+
+def paired_bootstrap_ci(  # noqa: C901
+    reliability_data_a: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = None,
+    reliability_data_b: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None = None,
+    level_of_measurement: LevelOfMeasurement | tuple[LevelOfMeasurement, LevelOfMeasurement] = "interval",
+    dtype: npt.DTypeLike = DEFAULT_DTYPE,
+    *,
+    confidence_level: float = 0.95,
+    n_resamples: int = 2000,
+    alternative_threshold: float | None = None,
+    method: Literal["percentile", "bca", "basic", "normal"] = "percentile",
+    random_state: int | np.random.Generator | np.random.RandomState | None = None,
+    return_distribution: bool = False,
+    **kwargs: Any,
+) -> BootstrapResult:
+    """Paired bootstrap confidence interval for the difference of two Krippendorff alphas.
+
+    The same annotated units are scored under two scoring schemes (`reliability_data_a` and
+    `reliability_data_b`, each a `(M, N)` reliability matrix with columns aligned by unit).
+    Units are resampled with replacement *once per replicate* and the identical unit indices are
+    applied to both schemes, so the bootstrap distribution of
+    $\\Delta = \\alpha_A - \\alpha_B$ preserves the within-unit pairing of the two scorings.
+    Partial missing ratings are carried along with their unit column in each scheme independently;
+    correspondence is always by original unit position.
+
+    Every replicate difference is computed by evaluating `alpha` directly on the two resampled
+    matrices (the same computation as calling `alpha(data_a[:, cols]) - alpha(data_b[:, cols])`),
+    so each stored replicate agrees with the direct paired recomputation to floating-point precision
+    (well within `1e-10`).
+
+    Parameters
+    ----------
+    reliability_data_a : array_like or mapping or sequence of mappings
+        Reliability data matrix of the first scoring scheme, shape `(M_A, N)`, with `N` units in
+        the same column order as `reliability_data_b`. Missing values are represented by `np.nan`.
+    reliability_data_b : array_like or mapping or sequence of mappings
+        Reliability data matrix of the second scoring scheme, shape `(M_B, N)`, aligned unit-for-unit
+        with `reliability_data_a` (the number of coders `M_B` may differ from `M_A`).
+    level_of_measurement : str, callable, or tuple of two such specs, default "interval"
+        Measurement metric for both schemes, or `(level_a, level_b)` when the two schemes use
+        different metrics/domains. See `alpha` for the available levels and custom callables.
+    dtype : data-type, default np.float64
+        Computation data type (must be an inexact, non-complex float type).
+    confidence_level : float, default 0.95
+        Confidence level for the difference interval (strictly between 0 and 1).
+    n_resamples : int, default 2000
+        Number of paired bootstrap resamples.
+    alternative_threshold : float, optional
+        If given, also return `q_value` = empirical fraction of paired replicates with
+        $\\Delta^* < \\text{alternative_threshold}$.
+    method : {"percentile", "bca", "basic", "normal"}, default "percentile"
+        Interval method applied to the paired difference distribution.
+    random_state : int, Generator, RandomState, or None, optional
+        Seed or random generator for reproducible shared unit draws.
+    return_distribution : bool, default False
+        If True, `result.resamples` holds the `n_resamples` paired differences (NaN for undefined
+        replicates), and `result.resamples_a`/`result.resamples_b` hold the per-scheme replicates.
+
+    Returns
+    -------
+    result : BootstrapResult
+        `result.alpha` (and `result.difference`) is the observed difference
+        `alpha_a - alpha_b`; `result.confidence_interval`/`ci_low`/`ci_high` are the interval for
+        the difference; `result.standard_error` is the SE of the paired differences;
+        `result.alpha_a`/`result.alpha_b` are the individual point estimates; `result.resamples`
+        is the paired difference distribution when `return_distribution` is True.
+
+    Notes
+    -----
+    - If the two scoring schemes are identical, every paired difference is exactly zero and the
+      interval has width zero.
+    - Swapping the two arguments negates the observed difference and the replicate distribution,
+      and negates (and swaps) the interval endpoints.
+    - The original single-scheme `bootstrap_ci` interface is unaffected.
+
+    Examples
+    --------
+    >>> from krippendorff import paired_bootstrap_ci
+    >>> scheme_a = [[1, 2, 3, 4, 5], [1, 2, 3, 4, 5], [1, 2, 4, 4, 5]]
+    >>> scheme_b = [[1, 2, 3, 4, 5], [1, 2, 3, 4, 5], [1, 3, 3, 4, 5]]
+    >>> res = paired_bootstrap_ci(scheme_a, scheme_b, level_of_measurement="interval",
+    ...                           n_resamples=200, random_state=42)
+    >>> round(res.alpha_a, 6), round(res.alpha_b, 6)
+    (0.969828, 0.967742)
+    >>> round(res.difference, 6)
+    0.002086
+    >>> res.ci_low < res.ci_high
+    True
+    >>> same = paired_bootstrap_ci(scheme_a, scheme_a, level_of_measurement="interval",
+    ...                             n_resamples=50, random_state=0)
+    >>> same.confidence_interval
+    (0.0, 0.0)
+    """
+    # Accept the common alternative keyword spellings for the two datasets and options.
+    if reliability_data_a is None:
+        for alias in _PAIRED_DATA_A_ALIASES:
+            if alias in kwargs and kwargs[alias] is not None:
+                reliability_data_a = kwargs.pop(alias)
+                break
+    for alias in _PAIRED_DATA_A_ALIASES:
+        kwargs.pop(alias, None)
+
+    if reliability_data_b is None:
+        for alias in _PAIRED_DATA_B_ALIASES:
+            if alias in kwargs and kwargs[alias] is not None:
+                reliability_data_b = kwargs.pop(alias)
+                break
+    for alias in _PAIRED_DATA_B_ALIASES:
+        kwargs.pop(alias, None)
+
+    lm_a_override: LevelOfMeasurement | None = None
+    lm_b_override: LevelOfMeasurement | None = None
+    lm_shared_override: LevelOfMeasurement | None = None
+    for shared_alias in ("level", "measurement", "metric"):
+        if shared_alias in kwargs:
+            lm_shared_override = kwargs.pop(shared_alias)
+    for alias in _PAIRED_LM_A_ALIASES:
+        if alias in kwargs:
+            lm_a_override = kwargs.pop(alias)
+    for alias in _PAIRED_LM_B_ALIASES:
+        if alias in kwargs:
+            lm_b_override = kwargs.pop(alias)
+
+    for alias, target in _PAIRED_OPTION_ALIASES.items():
+        if alias in kwargs:
+            value = kwargs.pop(alias)
+            if target == "confidence_level":
+                confidence_level = value
+            elif target == "n_resamples":
+                n_resamples = value
+            elif target == "random_state":
+                random_state = value
+            elif target == "return_distribution":
+                return_distribution = value
+            elif target == "alternative_threshold":
+                alternative_threshold = value
+
+    if kwargs:
+        unexpected = ", ".join(sorted(kwargs))
+        raise TypeError(f"paired_bootstrap_ci got unexpected keyword argument(s): {unexpected}")
+
+    if reliability_data_b is None and reliability_data_a is not None:
+        pair = _maybe_unpack_data_pair(reliability_data_a)
+        if pair is not None:
+            reliability_data_a, reliability_data_b = pair
+
+    if reliability_data_a is None or reliability_data_b is None:
+        raise ValueError(
+            "Both scoring schemes must be provided as the first two arguments "
+            "(reliability_data_a and reliability_data_b)."
+        )
+
+    if not (isinstance(confidence_level, (int, float, np.floating)) and 0.0 < confidence_level < 1.0):
+        raise ValueError("confidence_level must be between 0 and 1.")
+
+    if not (isinstance(n_resamples, (int, np.integer)) and n_resamples >= 2):
+        raise ValueError("n_resamples must be an integer >= 2.")
+
+    if method not in ("percentile", "bca", "basic", "normal"):
+        raise ValueError(f"Invalid method {method!r}. Expected one of 'percentile', 'bca', 'basic', 'normal'.")
+
+    if alternative_threshold is not None:
+        if not (
+            isinstance(alternative_threshold, (int, float, np.floating))
+            and np.isfinite(alternative_threshold)
+            and not isinstance(alternative_threshold, bool)
+        ):
+            raise ValueError("alternative_threshold must be a finite real number.")
+
+    dtype_dt = np.dtype(dtype)
+    if not np.issubdtype(dtype_dt, np.inexact):
+        raise ValueError("`dtype` must be an inexact type.")
+    if np.issubdtype(dtype_dt, np.complexfloating):
+        raise ValueError("paired_bootstrap_ci does not support complex dtypes.")
+
+    base_lm: LevelOfMeasurement | tuple[LevelOfMeasurement, LevelOfMeasurement] = (
+        lm_shared_override if lm_shared_override is not None else level_of_measurement
+    )
+    if isinstance(base_lm, tuple) and len(base_lm) == 2:
+        lm_a: LevelOfMeasurement = lm_a_override if lm_a_override is not None else base_lm[0]
+        lm_b: LevelOfMeasurement = lm_b_override if lm_b_override is not None else base_lm[1]
+    else:
+        lm_a = lm_a_override if lm_a_override is not None else base_lm
+        lm_b = lm_b_override if lm_b_override is not None else base_lm
+
+    arr_a = np.asarray(reliability_data_a)
+    arr_b = np.asarray(reliability_data_b)
+    if arr_a.ndim != 2 or arr_b.ndim != 2:
+        raise ValueError(
+            "Both scoring schemes must be 2D reliability data matrices with shape (M, N) "
+            "(coders as rows, units as columns)."
+        )
+
+    n_units = arr_a.shape[1]
+    if arr_b.shape[1] != n_units:
+        raise ValueError(
+            f"The two scoring schemes must cover the same units and be aligned by column: "
+            f"scheme A has {n_units} columns but scheme B has {arr_b.shape[1]}."
+        )
+    if n_units < 2:
+        raise ValueError("At least 2 units are required for a paired bootstrap.")
+
+    # Observed point estimates on the original, fully aligned units.
+    obs_a = alpha(reliability_data_a, level_of_measurement=lm_a, dtype=dtype_dt)
+    obs_b = alpha(reliability_data_b, level_of_measurement=lm_b, dtype=dtype_dt)
+    alpha_a_val = float(obs_a)
+    alpha_b_val = float(obs_b)
+    observed_diff = alpha_a_val - alpha_b_val
+
+    # One shared unit-level draw sequence drives both schemes, preserving the pairing.
+    rng = _get_rng(random_state)
+    p_units = [1.0 / n_units] * n_units
+    w_draws = rng.multinomial(n_units, p_units, size=n_resamples)
+
+    diff_star = np.empty(n_resamples, dtype=dtype_dt)
+    alpha_a_star = np.empty(n_resamples, dtype=dtype_dt) if return_distribution else None
+    alpha_b_star = np.empty(n_resamples, dtype=dtype_dt) if return_distribution else None
+
+    for b in range(n_resamples):
+        unit_cols = np.repeat(np.arange(n_units), w_draws[b])
+        res_a = _safe_alpha_components(arr_a[:, unit_cols], level_of_measurement=lm_a, dtype=dtype_dt)
+        res_b = _safe_alpha_components(arr_b[:, unit_cols], level_of_measurement=lm_b, dtype=dtype_dt)
+        if res_a is None or res_b is None:
+            diff_star[b] = np.nan
+            if alpha_a_star is not None:
+                alpha_a_star[b] = np.nan
+            if alpha_b_star is not None:
+                alpha_b_star[b] = np.nan
+            continue
+        a_star_b = float(res_a.alpha)
+        b_star_b = float(res_b.alpha)
+        if not (np.isfinite(a_star_b) and np.isfinite(b_star_b)) or res_a.d_e == 0.0 or res_b.d_e == 0.0:
+            diff_star[b] = np.nan
+            if alpha_a_star is not None:
+                alpha_a_star[b] = np.nan
+            if alpha_b_star is not None:
+                alpha_b_star[b] = np.nan
+            continue
+        diff_star[b] = a_star_b - b_star_b
+        if alpha_a_star is not None:
+            alpha_a_star[b] = a_star_b
+        if alpha_b_star is not None:
+            alpha_b_star[b] = b_star_b
+
+    finite_mask = np.isfinite(diff_star)
+    valid_diffs = diff_star[finite_mask]
+    n_invalid = n_resamples - len(valid_diffs)
+    if len(valid_diffs) < 2:
+        raise ValueError(
+            "Fewer than 2 valid paired bootstrap resamples could be estimated "
+            "(resamples had zero expected disagreement or fewer than 2 pairable ratings in either scheme)."
+        )
+    if n_invalid > 0:
+        warnings.warn(
+            f"{n_invalid} of {n_resamples} paired bootstrap resamples were undefined in at least one "
+            "scoring scheme (zero expected disagreement or fewer than 2 pairable ratings) and were "
+            "omitted from confidence interval estimation.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    se = float(np.std(valid_diffs, ddof=1))
+
+    alpha_low_pct = 100.0 * (1.0 - confidence_level) / 2.0
+    alpha_high_pct = 100.0 - alpha_low_pct
+
+    if method == "percentile":
+        ci_low = float(np.percentile(valid_diffs, alpha_low_pct))
+        ci_high = float(np.percentile(valid_diffs, alpha_high_pct))
+    elif method == "basic":
+        ci_low = float(2.0 * observed_diff - np.percentile(valid_diffs, alpha_high_pct))
+        ci_high = float(2.0 * observed_diff - np.percentile(valid_diffs, alpha_low_pct))
+    elif method == "normal":
+        alpha_tail = (1.0 - confidence_level) / 2.0
+        z = -_norm_ppf(alpha_tail)
+        ci_low = float(observed_diff - z * se)
+        ci_high = float(observed_diff + z * se)
+    else:  # bca
+        jackknife_diffs = np.empty(n_units, dtype=np.float64)
+        keep_mask_base = np.arange(n_units)
+        for u in range(n_units):
+            keep_cols = keep_mask_base[keep_mask_base != u]
+            jack_a = _safe_alpha_components(arr_a[:, keep_cols], level_of_measurement=lm_a, dtype=dtype_dt)
+            jack_b = _safe_alpha_components(arr_b[:, keep_cols], level_of_measurement=lm_b, dtype=dtype_dt)
+            if jack_a is None or jack_b is None or jack_a.d_e == 0.0 or jack_b.d_e == 0.0:
+                jackknife_diffs[u] = np.nan
+            else:
+                jackknife_diffs[u] = float(jack_a.alpha) - float(jack_b.alpha)
+        ci_low, ci_high = _compute_paired_bca_interval(
+            valid_diffs=valid_diffs,
+            observed_diff=observed_diff,
+            confidence_level=confidence_level,
+            jackknife_diffs=jackknife_diffs,
+            fallback_pct=(alpha_low_pct, alpha_high_pct),
+        )
+
+    q_val = float(np.mean(valid_diffs < alternative_threshold)) if alternative_threshold is not None else None
+
+    return BootstrapResult(
+        alpha=observed_diff,
+        confidence_interval=(ci_low, ci_high),
+        standard_error=se,
+        q_value=q_val,
+        resamples=diff_star if return_distribution else None,
+        alpha_a=alpha_a_val,
+        alpha_b=alpha_b_val,
+        resamples_a=alpha_a_star,
+        resamples_b=alpha_b_star,
+    )
+
+
+# Descriptive aliases for the paired-difference entry point.
+bootstrap_ci_difference = paired_bootstrap_ci
+bootstrap_difference_ci = paired_bootstrap_ci
+bootstrap_paired_ci = paired_bootstrap_ci
+bootstrap_diff_ci = paired_bootstrap_ci
+paired_difference_ci = paired_bootstrap_ci
+difference_bootstrap_ci = paired_bootstrap_ci
+bootstrap_paired_difference_ci = paired_bootstrap_ci
+paired_alpha_difference_ci = paired_bootstrap_ci
+paired_bootstrap_ci_difference = paired_bootstrap_ci
+bootstrap_ci_paired_difference = paired_bootstrap_ci
+paired_ci_difference = paired_bootstrap_ci
+compare_bootstrap_ci = paired_bootstrap_ci

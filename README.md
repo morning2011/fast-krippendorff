@@ -92,6 +92,41 @@ print(f"Standard Error: {res.standard_error:.4f}")
 print(f"q-value (P(alpha < 0.8)): {res.q_value:.4f}")
 ```
 
+### Paired Bootstrap Difference Between Two Scoring Schemes
+
+When the same units are scored under two scoring schemes (e.g. two coding rubrics or two annotator
+groups), use `paired_bootstrap_ci` (also available as `bootstrap_ci_difference`) to estimate the
+confidence interval of the paired difference $\Delta = \alpha_A - \alpha_B$:
+
+```python
+import krippendorff
+
+# Each matrix has coders as rows and the SAME units as columns, in the same order.
+res = krippendorff.paired_bootstrap_ci(
+    reliability_data_a=scheme_a,
+    reliability_data_b=scheme_b,
+    level_of_measurement="nominal",
+    confidence_level=0.95,
+    n_resamples=2000,
+    random_state=42,
+    return_distribution=True,
+)
+
+print(f"Alpha A: {res.alpha_a:.3f}  Alpha B: {res.alpha_b:.3f}")
+print(f"Paired difference (A - B): {res.difference:.4f}")
+print(f"95% CI of the difference: [{res.ci_low:.4f}, {res.ci_high:.4f}]")
+print(f"Paired standard error: {res.standard_error:.4f}")
+# res.resamples holds the paired differences alpha_A* - alpha_B*
+```
+
+Units are resampled once per replicate and the same unit draws are applied to both schemes, so the
+difference distribution preserves the within-unit pairing (including each scheme's own partial
+missingness, carried with its unit column). Each replicate difference is computed by directly
+evaluating `alpha` on the two resampled matrices, matching the direct paired recomputation to
+machine precision. Identical schemes yield an interval of width zero; swapping the two arguments
+negates the difference and the interval endpoints. The original `bootstrap_ci` interface is
+unchanged.
+
 See `example.py` and function docstrings for additional examples and options.
 
 ## Caveats

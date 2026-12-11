@@ -64,6 +64,31 @@ def main() -> None:
     print(f"  95% CI: [{boot_res.ci_low:.4f}, {boot_res.ci_high:.4f}]")
     print(f"  Standard Error: {boot_res.standard_error:.4f}")
 
+    print()
+    print("Paired bootstrap difference between two scoring schemes (95% CI):")
+    scheme_a = [
+        [np.nan, np.nan, np.nan, np.nan, np.nan, 3, 4, 1, 2, 1, 1, 3, 3, np.nan, 3],
+        [1, np.nan, 2, 1, 3, 3, 4, 3, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan],
+        [np.nan, np.nan, 2, 1, 3, 4, 4, np.nan, 2, 1, 1, 3, 3, np.nan, 4],
+    ]
+    scheme_b = [
+        [np.nan, 2, np.nan, np.nan, np.nan, 3, 4, 1, 2, 1, 1, 3, 3, 2, 3],
+        [1, np.nan, 2, 1, 3, 2, 4, 3, 2, np.nan, np.nan, 2, np.nan, np.nan, np.nan],
+        [np.nan, np.nan, 2, 1, 3, 4, 4, 2, 2, 1, 1, 3, 3, np.nan, 4],
+    ]
+    paired_res = krippendorff.paired_bootstrap_ci(
+        scheme_a,
+        scheme_b,
+        level_of_measurement="nominal",
+        n_resamples=500,
+        random_state=42,
+    )
+    print(f"  Alpha A: {paired_res.alpha_a:.4f}")
+    print(f"  Alpha B: {paired_res.alpha_b:.4f}")
+    print(f"  Difference (A - B): {paired_res.difference:.4f}")
+    print(f"  95% CI of difference: [{paired_res.ci_low:.4f}, {paired_res.ci_high:.4f}]")
+    print(f"  Paired Standard Error: {paired_res.standard_error:.4f}")
+
 
 if __name__ == "__main__":
     main()
