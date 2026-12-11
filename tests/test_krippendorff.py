@@ -274,3 +274,132 @@ def test_coincidences_diagonal_numerical_stability() -> None:
     assert coincidences.dtype == np.float16
     assert np.isclose(coincidences[0, 0], 1.0)
     assert np.isclose(coincidences[1, 1], 0.0)
+
+
+def _nominal_reference_components(
+    reliability_data: npt.NDArray,
+    value_domain: npt.NDArray,
+    dtype: np.dtype | None = None,
+) -> tuple[float, float, float]:
+    """Reference nominal components via the dense coincidence/distance formulation."""
+    if dtype is None:
+        dtype = np.dtype(np.float64)
+    counts = krippendorff.krippendorff._reliability_data_to_value_counts(reliability_data, value_domain)
+    o = krippendorff.krippendorff._coincidences(counts, dtype=dtype)
+    n_v = o.sum(axis=0)
+    e, _, _ = krippendorff.krippendorff._compute_expected_coincidences(value_domain, n_v, dtype, None, None, None)
+    d = krippendorff.krippendorff._distances(
+        value_domain, krippendorff.krippendorff._nominal_metric, n_v.astype(np.int_), dtype=dtype
+    )
+    do = (o * d).sum() / o.sum()
+    de = (e * d).sum() / e.sum()
+    return float(do), float(de), float(1 - do / de)
+
+
+def test_nominal_large_domain_peak_memory() -> None:
+    """Nominal alpha over a 4096-value domain with two ratings per unit stays well under 64 MiB."""
+    n_units = 4096
+    n_values = 4096
+    rng = np.random.default_rng(7)
+    reliability_data = rng.integers(0, n_values, size=(2, n_units)).astype(np.float64)
+    reliability_data[0, ::7] = np.nan
+
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    try:
+        res = alpha(
+            reliability_data=reliability_data,
+            level_of_measurement="nominal",
+            return_components=True,
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert np.isfinite(res.alpha)
+    assert peak < 64 * 1024 * 1024
+
+
+def test_nominal_large_domain_matches_dense_formulation() -> None:
+    """The compact nominal path reproduces the dense coincidence/distance statistics exactly."""
+    rng = np.random.default_rng(11)
+    for n_units, n_values in ((300, 400), (1500, 900), (2000, 2000)):
+        reliability_data = rng.integers(0, n_values, size=(3, n_units)).astype(np.float64)
+        reliability_data[rng.random(reliability_data.shape) < 0.15] = np.nan
+        domain = np.unique(reliability_data[~np.isnan(reliability_data)])
+        do_ref, de_ref, alpha_ref = _nominal_reference_components(reliability_data, domain)
+
+        res = alpha(
+            reliability_data=reliability_data,
+            level_of_measurement="nominal",
+            return_components=True,
+        )
+        assert abs(res.d_o - do_ref) <= 1e-12
+        assert abs(res.d_e - de_ref) <= 1e-12
+        assert abs(res.alpha - alpha_ref) <= 1e-12
+
+
+def test_nominal_alpha_invariant_under_category_renaming() -> None:
+    """Relabeling categories must not change the nominal alpha or its components."""
+    rng = np.random.default_rng(3)
+    n_units, n_values = 1200, 300
+    reliability_data = rng.integers(0, n_values, size=(4, n_units)).astype(np.float64)
+    reliability_data[rng.random(reliability_data.shape) < 0.1] = np.nan
+    permutation = rng.permutation(n_values)
+    renamed = reliability_data.copy()
+    valid = ~np.isnan(reliability_data)
+    renamed[valid] = permutation[reliability_data[valid].astype(np.int64)]
+
+    base = alpha(reliability_data=reliability_data, level_of_measurement="nominal", return_components=True)
+    other = alpha(reliability_data=renamed, level_of_measurement="nominal", return_components=True)
+    assert base.alpha == other.alpha
+    assert base.d_o == other.d_o
+    assert base.d_e == other.d_e
+
+
+def test_nominal_missing_and_unpairable_units_semantics() -> None:
+    """Units with a single rating (or none) are excluded exactly as in the dense formulation."""
+    rng = np.random.default_rng(5)
+    n_units, n_values = 500, 350
+    reliability_data = rng.integers(0, n_values, size=(3, n_units)).astype(np.float64)
+    reliability_data[rng.random(reliability_data.shape) < 0.35] = np.nan
+    # Force some units to be entirely missing.
+    reliability_data[:, :20] = np.nan
+    domain = np.unique(reliability_data[~np.isnan(reliability_data)])
+
+    do_ref, de_ref, alpha_ref = _nominal_reference_components(reliability_data, domain)
+    res = alpha(reliability_data=reliability_data, level_of_measurement="nominal", return_components=True)
+    assert abs(res.d_o - do_ref) <= 1e-12
+    assert abs(res.d_e - de_ref) <= 1e-12
+    assert abs(res.alpha - alpha_ref) <= 1e-12
+
+
+def test_nominal_compact_path_with_reference_data() -> None:
+    """Subsample alpha over a large domain matches the dense reference variant."""
+    rng = np.random.default_rng(9)
+    n_units, n_values = 1500, 1200
+    all_data = rng.integers(0, n_values, size=(2, n_units)).astype(np.float64)
+    subsample = all_data[:, :600]
+    domain = np.unique(all_data[~np.isnan(all_data)])
+
+    res = alpha(
+        reliability_data=subsample,
+        value_domain=domain,
+        level_of_measurement="nominal",
+        all_reliability_data=all_data,
+        return_components=True,
+    )
+
+    counts = krippendorff.krippendorff._reliability_data_to_value_counts(subsample, domain)
+    o = krippendorff.krippendorff._coincidences(counts)
+    e, _, _ = krippendorff.krippendorff._compute_expected_coincidences(
+        domain, o.sum(axis=0), np.dtype(np.float64), all_data, None, None
+    )
+    d = krippendorff.krippendorff._distances(
+        domain, krippendorff.krippendorff._nominal_metric, o.sum(axis=0).astype(np.int_)
+    )
+    do_ref = (o * d).sum() / o.sum()
+    de_ref = (e * d).sum() / e.sum()
+    assert abs(res.d_o - do_ref) <= 1e-12
+    assert abs(res.d_e - de_ref) <= 1e-12
+    assert abs(res.alpha - (1 - do_ref / de_ref)) <= 1e-12

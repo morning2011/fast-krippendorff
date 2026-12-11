@@ -825,6 +825,353 @@ _bipolar_metric = bipolar_metric()
 polar_metric = bipolar_metric
 
 
+_NOMINAL_BLOCK_ELEMENTS = 1 << 19
+
+
+class _CompactUnitValueCounts:
+    """CSR-like compact unit-by-value count matrix.
+
+    Only the non-zero counts of each unit are stored, which keeps memory at O(nnz + V)
+    instead of the O(N * V) dense representation. This is what makes the nominal fast
+    path usable when the value domain is large but each unit has few annotations.
+    """
+
+    __slots__ = ("data", "indices", "indptr", "shape")
+
+    def __init__(
+        self,
+        indptr: npt.NDArray[np.intp],
+        indices: npt.NDArray[np.intp],
+        data: npt.NDArray[np.int_],
+        shape: tuple[int, int],
+    ) -> None:
+        self.indptr = indptr
+        self.indices = indices
+        self.data = data
+        self.shape = shape
+
+    def row_sums(self) -> npt.NDArray[np.float64]:
+        """Number of annotations assigned to each unit."""
+        data = self.data.astype(np.float64, copy=False)
+        cumulative = np.zeros(data.size + 1, dtype=np.float64)
+        np.cumsum(data, out=cumulative[1:])
+        indptr = self.indptr
+        return cumulative[indptr[1:]] - cumulative[indptr[:-1]]
+
+    def to_dense(self) -> npt.NDArray[np.int_]:
+        """Expand to the dense `(N, V)` representation (only needed for degenerate domains)."""
+        n_units = self.shape[0]
+        dense = np.zeros(self.shape, dtype=np.int_)
+        rows = np.repeat(np.arange(n_units, dtype=np.intp), np.diff(self.indptr))
+        dense[rows, self.indices] = self.data
+        return dense
+
+
+def _compact_row_sums_and_squares(
+    compact: _CompactUnitValueCounts,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Per-unit annotation counts and squared-count sums, computed without densifying."""
+    data = compact.data.astype(np.float64, copy=False)
+    cumulative = np.zeros(data.size + 1, dtype=np.float64)
+    np.cumsum(data, out=cumulative[1:])
+    squared = np.zeros(data.size + 1, dtype=np.float64)
+    np.cumsum(data * data, out=squared[1:])
+    indptr = compact.indptr
+    return cumulative[indptr[1:]] - cumulative[indptr[:-1]], squared[indptr[1:]] - squared[indptr[:-1]]
+
+
+def _nominal_pair_totals_from_compact(
+    compact: _CompactUnitValueCounts,
+) -> tuple[float, float, npt.NDArray[np.float64]]:
+    """Observed pair totals for nominal data from a compact count matrix.
+
+    Returns the number of pairable coincidences, the part of them that falls on equal
+    values (the trace of the coincidence matrix), and the value marginals.
+    """
+    n_values = compact.shape[1]
+    row_sums, squared_sums = _compact_row_sums_and_squares(compact)
+    pairable_mask = row_sums >= 2
+    pairable_pairs = float(row_sums[pairable_mask].sum())
+    if pairable_pairs:
+        equal_pairs = float(
+            np.sum((squared_sums[pairable_mask] - row_sums[pairable_mask]) / (row_sums[pairable_mask] - 1.0))
+        )
+    else:
+        equal_pairs = 0.0
+
+    data = compact.data.astype(np.float64, copy=False)
+    n_v = np.bincount(compact.indices, weights=data, minlength=n_values).astype(np.float64, copy=False)
+    # Units with a single annotation contribute nothing to the marginals of pairable data;
+    # their contradiction with the coincidence diagonal cancels out in the dense formulation.
+    single_rows = np.flatnonzero(row_sums == 1)
+    if single_rows.size:
+        positions = compact.indptr[single_rows]
+        np.add.at(n_v, compact.indices[positions], -data[positions])
+    return pairable_pairs, equal_pairs, n_v
+
+
+def _nominal_pair_totals_from_dense(
+    counts: npt.NDArray,
+) -> tuple[float, float, npt.NDArray[np.float64]]:
+    """Observed pair totals for nominal data from a dense count matrix, processed in row blocks."""
+    n_units, n_values = counts.shape
+    pairable_pairs = 0.0
+    equal_pairs = 0.0
+    n_v = np.zeros(n_values, dtype=np.float64)
+    block_size = max(1, _NOMINAL_BLOCK_ELEMENTS // max(n_values, 1))
+    for start in range(0, n_units, block_size):
+        block = np.asarray(counts[start : start + block_size], dtype=np.float64)
+        if block.shape[0] == 0:
+            continue
+        row_sums = block.sum(axis=1)
+        pairable_mask = row_sums >= 2
+        if pairable_mask.any():
+            pairable_block = block[pairable_mask]
+            pairable_sums = row_sums[pairable_mask]
+            squared_sums = np.einsum("ij,ij->i", pairable_block, pairable_block)
+            pairable_pairs += float(pairable_sums.sum())
+            equal_pairs += float(np.sum((squared_sums - pairable_sums) / (pairable_sums - 1.0)))
+        n_v += block.sum(axis=0, where=pairable_mask[:, np.newaxis])
+    return pairable_pairs, equal_pairs, n_v
+
+
+def _compact_reliability_data_to_value_counts(
+    reliability_data: npt.NDArray, value_domain: npt.NDArray
+) -> _CompactUnitValueCounts:
+    """Build a compact count matrix from reliability data without an O(N * V) temporary.
+
+    Reliability data is indexed as `(unit, coder)`; columns are processed in blocks small
+    enough that the temporary comparison tensor stays around `_NOMINAL_BLOCK_ELEMENTS`.
+    """
+    n_units, n_coders = reliability_data.shape
+    n_values = len(value_domain)
+    block_size = max(1, _NOMINAL_BLOCK_ELEMENTS // max(n_values * max(n_coders, 1), 1))
+    indptr = np.zeros(n_units + 1, dtype=np.intp)
+    index_parts: list[npt.NDArray[np.intp]] = []
+    data_parts: list[npt.NDArray[np.int_]] = []
+    offset = 0
+    for start in range(0, n_units, block_size):
+        stop = min(start + block_size, n_units)
+        block = reliability_data[start:stop]
+        counts = (block[:, :, np.newaxis] == value_domain[np.newaxis, np.newaxis, :]).sum(axis=1)
+        per_unit = np.count_nonzero(counts, axis=1)
+        indptr[start + 1 : stop + 1] = offset + np.cumsum(per_unit, dtype=np.intp)
+        offset += int(per_unit.sum())
+        rows, cols = np.nonzero(counts)
+        index_parts.append(cols.astype(np.intp, copy=False))
+        data_parts.append(counts[rows, cols].astype(np.int_, copy=False))
+    indices = np.concatenate(index_parts) if index_parts else np.zeros(0, dtype=np.intp)
+    data = np.concatenate(data_parts) if data_parts else np.zeros(0, dtype=np.int_)
+    return _CompactUnitValueCounts(indptr, indices, data, (n_units, n_values))
+
+
+def _compact_dict_reliability_data_to_value_counts(
+    data: Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]],
+    value_domain: npt.ArrayLike | None,
+    level_of_measurement: LevelOfMeasurement,
+) -> tuple[_CompactUnitValueCounts, npt.NDArray]:
+    """Convert dictionary-based reliability data directly into a compact count matrix."""
+    coder_dicts = _extract_coder_dicts(data)
+
+    units = list(dict.fromkeys(u for d in coder_dicts for u in d.keys()))
+    distinct_values = list(dict.fromkeys(v for d in coder_dicts for v in d.values() if not _is_missing(v)))
+    domain_arr = _domain_from_raw_values(distinct_values, value_domain, level_of_measurement)
+
+    unit_to_idx = {u: i for i, u in enumerate(units)}
+    val_to_idx = {v: i for i, v in enumerate(domain_arr)}
+    n_units = len(units)
+    n_values = len(domain_arr)
+
+    unit_ids: list[int] = []
+    value_ids: list[int] = []
+    for d in coder_dicts:
+        for u, v in d.items():
+            if not _is_missing(v):
+                idx = val_to_idx.get(v)
+                if idx is None:
+                    raise ValueError("The reliability data contains out-of-domain values.")
+                unit_ids.append(unit_to_idx[u])
+                value_ids.append(idx)
+
+    if unit_ids:
+        keys, counts = np.unique(
+            np.asarray(unit_ids, dtype=np.int64) * n_values + np.asarray(value_ids, dtype=np.int64),
+            return_counts=True,
+        )
+        unit_indices = keys // n_values
+        value_indices = (keys % n_values).astype(np.intp)
+    else:
+        counts = np.zeros(0, dtype=np.int64)
+        unit_indices = np.zeros(0, dtype=np.int64)
+        value_indices = np.zeros(0, dtype=np.intp)
+
+    indptr = np.zeros(n_units + 1, dtype=np.intp)
+    np.cumsum(np.bincount(unit_indices, minlength=n_units), out=indptr[1:])
+    return (
+        _CompactUnitValueCounts(indptr, value_indices, counts.astype(np.int_, copy=False), (n_units, n_values)),
+        domain_arr,
+    )
+
+
+def _nominal_pair_totals(
+    value_counts: npt.NDArray | _CompactUnitValueCounts,
+) -> tuple[float, float, npt.NDArray[np.float64]]:
+    """Observed pair totals for nominal data on either representation."""
+    if isinstance(value_counts, _CompactUnitValueCounts):
+        return _nominal_pair_totals_from_compact(value_counts)
+    return _nominal_pair_totals_from_dense(value_counts)
+
+
+def _domain_supports_nominal_closed_form(value_domain: npt.NDArray) -> bool:
+    """Check that the nominal distance is exactly `1 - [v1 == v2]` on this domain.
+
+    Duplicate (or missing-like) domain entries make the zero-distance set larger than
+    the diagonal, so those cases keep using the generic distance-matrix path.
+    """
+    try:
+        values = value_domain.tolist()
+    except (AttributeError, TypeError):
+        return False
+    if any(_is_missing(v) for v in values):
+        return False
+    try:
+        return len(set(values)) == len(values)
+    except TypeError:
+        return False
+
+
+def _reference_marginals_from_all_value_counts(
+    all_value_counts: npt.ArrayLike, value_domain: npt.NDArray
+) -> npt.NDArray[np.float64]:
+    """Validate reference counts and return their value marginals."""
+    all_counts = np.asarray(all_value_counts)
+    if all_counts.ndim != 2:
+        raise ValueError("The all_value_counts must be a 2D array.")
+    if all_counts.shape[1] != len(value_domain):
+        raise ValueError("The number of columns of all_value_counts should be equal to the value domain length.")
+    if (
+        (
+            not np.issubdtype(all_counts.dtype, np.integer)
+            and not (np.issubdtype(all_counts.dtype, np.floating) and (all_counts % 1 == 0).all())
+        )
+        or not np.isfinite(all_counts).all()
+        or (all_counts < 0).any()
+    ):
+        raise ValueError("The all_value_counts must contain finite, non-negative integer counts.")
+    all_counts = all_counts.astype(np.int_, copy=False)
+    if (all_counts.sum(axis=-1) <= 1).all():
+        raise ValueError(
+            "There has to be at least one unit in all_value_counts with values assigned by at least two coders."
+        )
+    return _nominal_pair_totals_from_dense(all_counts)[2]
+
+
+def _reference_marginals_from_all_reliability_data(
+    all_rel_arr: npt.NDArray, value_domain: npt.NDArray
+) -> npt.NDArray[np.float64]:
+    """Validate reference reliability data and return its value marginals."""
+    all_computed_domain = _domain_from_reliability_data(all_rel_arr)
+    if not np.isin(all_computed_domain, value_domain).all():
+        raise ValueError("The reference reliability data contains out-of-domain values.")
+    compact = _compact_reliability_data_to_value_counts(all_rel_arr.T, value_domain)
+    if (compact.row_sums() <= 1).all():
+        raise ValueError(
+            "There has to be at least one unit in all_reliability_data with values assigned by at least two coders."
+        )
+    return _nominal_pair_totals_from_compact(compact)[2]
+
+
+def _validated_random_coincidences(
+    random_coincidences: npt.ArrayLike, value_domain: npt.NDArray, dtype: np.dtype
+) -> npt.NDArray:
+    """Validate a user-provided random coincidence matrix."""
+    e = np.asarray(random_coincidences, dtype=dtype)
+    if e.shape != (len(value_domain), len(value_domain)):
+        raise ValueError(
+            f"The random_coincidences shape {e.shape} must be equal to {(len(value_domain), len(value_domain))}."
+        )
+    if not np.isfinite(e).all() or (e < 0).any() or e.sum() <= 0:
+        raise ValueError("The random_coincidences matrix must be non-negative, finite, and have a positive sum.")
+    if not np.allclose(e, e.T):
+        raise ValueError("The random_coincidences matrix must be symmetric.")
+    return e
+
+
+def _nominal_expected_pair_totals(
+    value_domain: npt.NDArray,
+    n_v: npt.NDArray[np.float64],
+    dtype: np.dtype,
+    all_rel_arr: npt.NDArray | None,
+    all_value_counts: npt.ArrayLike | None,
+    random_coincidences: npt.ArrayLike | None,
+) -> tuple[float, float]:
+    """Totals of the random coincidence matrix for nominal data.
+
+    Returns the sum of the random coincidences and the sum of its diagonal (i.e. the
+    part of the expected coincidences that falls on equal values).
+    """
+    if all_rel_arr is not None:
+        n_v_ref = _reference_marginals_from_all_reliability_data(all_rel_arr, value_domain)
+    elif all_value_counts is not None:
+        n_v_ref = _reference_marginals_from_all_value_counts(all_value_counts, value_domain)
+    elif random_coincidences is not None:
+        e = _validated_random_coincidences(random_coincidences, value_domain, dtype)
+        return float(e.sum()), float(np.trace(e))
+    else:
+        n_v_ref = n_v
+
+    total = float(n_v_ref.sum())
+    if total <= 1.0:
+        return total, 0.0
+    trace = float((np.dot(n_v_ref, n_v_ref) - total) / (total - 1.0))
+    return total, trace
+
+
+def _nominal_alpha_closed_form(
+    value_counts: npt.NDArray | _CompactUnitValueCounts,
+    value_domain: npt.NDArray,
+    dtype: np.dtype,
+    level_of_measurement: LevelOfMeasurement,
+    all_rel_arr: npt.NDArray | None,
+    all_value_counts: npt.ArrayLike | None,
+    random_coincidences: npt.ArrayLike | None,
+) -> tuple[Any, Any, Any] | None:
+    """Compute nominal alpha from pair totals, never materializing a distance matrix.
+
+    For nominal data the distance is `1 - [v1 == v2]`, so both disagreements are fully
+    determined by the coincidence totals and their equal-value parts. This keeps peak
+    memory at O(nnz + V) regardless of how large the value domain is.
+
+    Returns None when the generic distance-matrix path must be used instead.
+    """
+    if level_of_measurement != "nominal":
+        return None
+    if not _domain_supports_nominal_closed_form(value_domain):
+        return None
+
+    pairable_pairs, equal_pairs, n_v = _nominal_pair_totals(value_counts)
+    if pairable_pairs <= 0:
+        return None
+
+    total, equal_total = _nominal_expected_pair_totals(
+        value_domain=value_domain,
+        n_v=n_v,
+        dtype=dtype,
+        all_rel_arr=all_rel_arr,
+        all_value_counts=all_value_counts,
+        random_coincidences=random_coincidences,
+    )
+    if total <= 0:
+        return None
+
+    do = (pairable_pairs - equal_pairs) / pairable_pairs
+    de = (total - equal_total) / total
+    d_o = dtype.type(do)
+    d_e = dtype.type(de)
+    alpha_val = dtype.type(1 - do / de) if de != 0.0 else d_o
+    return d_o, d_e, alpha_val
+
+
 def _coincidences(
     value_counts: npt.NDArray[np.int_],
     dtype: np.dtype[MetricResultScalarType] = DEFAULT_DTYPE,  # ty:ignore[invalid-parameter-default]
@@ -1139,6 +1486,143 @@ def _domain_from_reliability_data(reliability_data: npt.NDArray) -> npt.NDArray:
     elif kind in {"U", "S"}:
         return np.unique(reliability_data[reliability_data != "nan"])
     raise ValueError(f"Don't know how to construct value domain for dtype kind {kind}.")
+
+
+_COMPACT_NOMINAL_MIN_CELLS = 1 << 18
+
+
+def _should_use_compact_nominal(
+    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None,
+    value_counts: npt.ArrayLike | None,
+    value_domain: npt.ArrayLike | None,
+    level_of_measurement: LevelOfMeasurement,
+    all_reliability_data: npt.ArrayLike | None,
+) -> bool:
+    """Use the compact representation when a dense count matrix would be large.
+
+    The dense `(N, V)` count matrix is the memory bottleneck for nominal data over a big
+    value domain. Whenever reliability data (or dict annotations) is given and the dense
+    representation would exceed the small-matrix budget, build the compact one instead.
+    With a reference `all_reliability_data` the compact path is used whenever the
+    subsample or the reference itself would make the dense representation large.
+    """
+    if level_of_measurement != "nominal" or reliability_data is None or value_counts is not None:
+        return False
+    if _is_dict_reliability_data(reliability_data):
+        return True
+    rel_arr = np.asarray(reliability_data)
+    if rel_arr.ndim != 2:
+        return False
+    arrays = [rel_arr]
+    if all_reliability_data is not None:
+        all_rel_arr = np.asarray(all_reliability_data)
+        if all_rel_arr.ndim != 2:
+            return False
+        arrays.append(all_rel_arr)
+    if value_domain is not None:
+        try:
+            domain_len = len(_to_domain_array(value_domain))
+        except (TypeError, ValueError):
+            return False
+    else:
+        try:
+            domain_len = len(np.unique(np.concatenate([_domain_from_reliability_data(a) for a in arrays])))
+        except ValueError:
+            return False
+    return any(a.shape[1] * max(domain_len, 1) > _COMPACT_NOMINAL_MIN_CELLS for a in arrays)
+
+
+def _prepare_nominal_data_and_domain(
+    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]],
+    value_domain: npt.ArrayLike | None,
+    all_reliability_data: npt.ArrayLike | None,
+) -> tuple[_CompactUnitValueCounts, npt.NDArray, npt.NDArray | None]:
+    """Prepare value counts and domain for the compact nominal path, with the same validation as dense."""
+    all_rel_arr: npt.NDArray | None = None
+    if all_reliability_data is not None:
+        all_rel_arr = np.asarray(all_reliability_data)
+        if all_rel_arr.ndim != 2:
+            raise ValueError("The all_reliability_data must be a 2D array.")
+
+    if _is_dict_reliability_data(reliability_data):
+        if all_reliability_data is not None:
+            raise ValueError("Subsample with dict reliability_data is not supported.")
+        res_counts, res_domain = _compact_dict_reliability_data_to_value_counts(
+            reliability_data,  # ty:ignore[invalid-argument-type]
+            value_domain,
+            "nominal",
+        )
+        return _validate_compact_nominal_counts(res_counts, res_domain), res_domain, None
+
+    rel_arr = np.asarray(reliability_data)
+    computed_value_domain = _domain_from_reliability_data(rel_arr)
+    if all_rel_arr is not None:
+        all_computed_domain = _domain_from_reliability_data(all_rel_arr)
+        combined_computed_domain = np.unique(np.concatenate([computed_value_domain, all_computed_domain]))
+    else:
+        combined_computed_domain = computed_value_domain
+
+    if value_domain is None:
+        res_domain = combined_computed_domain
+    else:
+        res_domain = _to_domain_array(value_domain)
+        if not np.isin(computed_value_domain, res_domain).all():
+            raise ValueError("The reliability data contains out-of-domain values.")
+        if all_rel_arr is not None and not np.isin(all_computed_domain, res_domain).all():
+            raise ValueError("The reference reliability data contains out-of-domain values.")
+
+    res_counts = _compact_reliability_data_to_value_counts(rel_arr.T, res_domain)
+    return _validate_compact_nominal_counts(res_counts, res_domain), res_domain, all_rel_arr
+
+
+def _validate_compact_nominal_counts(
+    res_counts: _CompactUnitValueCounts, res_domain: npt.NDArray
+) -> _CompactUnitValueCounts:
+    if len(res_domain) <= 1:
+        raise ValueError("There has to be more than one value in the domain.")
+    if (res_counts.row_sums() <= 1).all():
+        raise ValueError("There has to be at least one unit with values assigned by at least two coders.")
+    return res_counts
+
+
+def _prepare_counts_for_alpha(
+    reliability_data: npt.ArrayLike | Mapping[Any, Mapping[Any, Any]] | Sequence[Mapping[Any, Any]] | None,
+    value_counts: npt.ArrayLike | None,
+    value_domain: npt.ArrayLike | None,
+    level_of_measurement: LevelOfMeasurement,
+    all_reliability_data: npt.ArrayLike | None,
+    all_value_counts: npt.ArrayLike | None,
+    random_coincidences: npt.ArrayLike | None,
+) -> tuple[npt.NDArray[np.int_] | _CompactUnitValueCounts, npt.NDArray, npt.NDArray | None]:
+    """Pick the dense or compact representation and prepare counts and domain accordingly."""
+    if not _should_use_compact_nominal(
+        reliability_data=reliability_data,
+        value_counts=value_counts,
+        value_domain=value_domain,
+        level_of_measurement=level_of_measurement,
+        all_reliability_data=all_reliability_data,
+    ):
+        return _prepare_data_and_domain(
+            reliability_data=reliability_data,
+            value_counts=value_counts,
+            value_domain=value_domain,
+            level_of_measurement=level_of_measurement,
+            all_reliability_data=all_reliability_data,
+            all_value_counts=all_value_counts,
+            random_coincidences=random_coincidences,
+        )
+
+    assert reliability_data is not None
+    if sum(p is not None for p in (all_reliability_data, all_value_counts, random_coincidences)) > 1:
+        raise ValueError(
+            "At most one of all_reliability_data, all_value_counts, or random_coincidences can be provided."
+        )
+    res_counts, res_domain, all_rel_arr = _prepare_nominal_data_and_domain(
+        reliability_data=reliability_data,
+        value_domain=value_domain,
+        all_reliability_data=all_reliability_data,
+    )
+    return res_counts, res_domain, all_rel_arr
 
 
 def _prepare_data_and_domain(  # noqa: C901
@@ -1501,7 +1985,7 @@ def alpha(
     >>> print(round(alpha(bip_data, level_of_measurement="bipolar"), 4))
     0.7826
     """
-    value_counts, value_domain, all_rel_arr = _prepare_data_and_domain(
+    value_counts, value_domain, all_rel_arr = _prepare_counts_for_alpha(
         reliability_data=reliability_data,
         value_counts=value_counts,
         value_domain=value_domain,
@@ -1519,6 +2003,27 @@ def alpha(
         np.iscomplexobj(value_domain) or any(isinstance(v, (complex, np.complexfloating)) for v in value_domain)
     ):
         raise ValueError(f"Level of measurement {level_of_measurement!r} does not support complex values.")
+
+    nominal_result = _nominal_alpha_closed_form(
+        value_counts=value_counts,
+        value_domain=value_domain,
+        dtype=dtype,
+        level_of_measurement=level_of_measurement,
+        all_rel_arr=all_rel_arr,
+        all_value_counts=all_value_counts,
+        random_coincidences=random_coincidences,
+    )
+    if nominal_result is not None:
+        do, de, alpha_val = nominal_result
+        if de == 0:
+            raise ValueError("Expected disagreement is zero, making Krippendorff's alpha undefined.")
+        if return_components:
+            return AlphaResult(alpha=alpha_val, d_o=do, d_e=de)
+        return alpha_val
+
+    if isinstance(value_counts, _CompactUnitValueCounts):
+        # Degenerate domains (duplicates or missing entries) need the generic distance matrix.
+        value_counts = value_counts.to_dense()
 
     distance_metric = _distance_metric(level_of_measurement)
 
